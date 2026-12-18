@@ -194,7 +194,7 @@ internal sealed class OpenCodeJsonReader(string storageDirectory)
             }
         }
 
-        return OpenCodeTranscriptBuilder.Build(summary, messages, partsByMessage, options);
+        return OpenCodeTranscriptBuilder.Build(summary, messages, messages.Count, partsByMessage, options);
     }
 
     private int CountMessages(string sessionId)

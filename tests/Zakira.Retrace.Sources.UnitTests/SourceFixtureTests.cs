@@ -1,6 +1,10 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Zakira.Retrace.Abstractions;
 using Zakira.Retrace.Core.Configuration;
+using Zakira.Retrace.Core.DependencyInjection;
+using Zakira.Retrace.Core.Index;
+using Zakira.Retrace.Core.Services;
 using Zakira.Retrace.Sources.CopilotCli;
 using Zakira.Retrace.Sources.CopilotVsCode;
 using Zakira.Retrace.Sources.OpenCode;
@@ -95,6 +99,88 @@ public sealed class SourceFixtureTests
 
         tool.ToolName.Should().Be("bash", "the call itself is always visible");
         tool.Output.Should().BeNull("captured output is opt-in because it dominates transcript size");
+    }
+
+    [Fact]
+    public async Task OpenCode_v2_reads_inline_messages_in_sequence_order_and_honours_transcript_options()
+    {
+        using var temp = SourceFixtures.NewDirectory();
+        SourceFixtures.AddOpenCodeV2Sessions(temp.Path);
+        var source = CreateOpenCode(temp.Path);
+        var token = TestContext.Current.CancellationToken;
+
+        var probe = await source.ProbeAsync(token);
+        probe.IsAvailable.Should().BeTrue();
+        probe.SessionCount.Should().Be(3, "archived sessions are indexed, children are opt-in");
+        probe.HarnessVersion.Should().Be("2.3.0");
+        var sessions = await CollectAsync(source.ListAsync(SessionFilter.All with { Agent = "plan", Limit = 1 }, token));
+        var recent = sessions.Should().ContainSingle().Which;
+        recent.Ref.NativeId.Should().Be("ses_current");
+        recent.Stats.MessageCount.Should().Be(2, "idle markers are not messages");
+        recent.Stats.TotalTokens.Should().Be(125);
+
+        var transcript = (await source.GetAsync(recent.Ref.NativeId, TranscriptOptions.Default, token))!;
+        transcript.Summary.Preview.Should().Be("How do we get started?");
+        transcript.Summary.ContentHash.Should().Be(recent.ContentHash);
+        transcript.TotalTurns.Should().Be(2);
+        transcript.Turns.Select(turn => turn.Role).Should().Equal(TurnRole.User, TurnRole.Assistant);
+        var answer = transcript.Turns[1];
+        answer.Model.Should().Be("fixture-model");
+        answer.PlainText.Should().Contain("onboarding request form");
+        answer.Blocks.OfType<ReasoningBlock>().Should().BeEmpty();
+        answer.Blocks.OfType<ToolCallBlock>().Should().ContainSingle().Which.Output.Should().BeNull();
+        transcript.Files.Should().ContainSingle().Which.Path.Should().Be("form.md");
+
+        var page = (await source.GetAsync(recent.Ref.NativeId, TranscriptOptions.Default with { MaxCharacters = 1 }, token))!;
+        page.NextTurnIndex.Should().Be(1);
+        var next = (await source.GetAsync(recent.Ref.NativeId, TranscriptOptions.Full with { FromTurn = page.NextTurnIndex }, token))!;
+        var turn = next.Turns.Should().ContainSingle().Which;
+        turn.Index.Should().Be(1);
+        turn.Blocks.OfType<ReasoningBlock>().Should().ContainSingle();
+        var tool = turn.Blocks.OfType<ToolCallBlock>().Should().ContainSingle().Which;
+        tool.ToolName.Should().Be("read");
+        tool.CallId.Should().Be("call_1");
+        tool.Output.Should().Be("Form located");
+        tool.Duration.Should().Be(TimeSpan.FromMilliseconds(500));
+    }
+
+    [Fact]
+    public async Task OpenCode_refresh_after_upgrade_finds_v2_content_and_keeps_legacy_only_sessions()
+    {
+        using var temp = SourceFixtures.NewDirectory();
+        var config = new RetraceConfig();
+        config.Sources.OpenCode.DataDirectory = temp.Path;
+        config.Index.Path = temp.Combine("index.db");
+        config.Index.AutoRefreshMinIntervalMinutes = 0;
+        config.Embeddings.Enabled = false;
+        using var services = new ServiceCollection().AddRetraceCore(config).AddOpenCodeSource().BuildServiceProvider();
+        var catalog = services.GetRequiredService<SessionCatalog>();
+        var source = (OpenCodeSessionSource)catalog.Sources.Single();
+        var token = TestContext.Current.CancellationToken;
+
+        SourceFixtures.CreateOpenCodeDatabase(temp.Path, sessions: 2);
+        var options = new IndexBuildOptions { Embed = false, Prune = true };
+        (await catalog.RefreshIndexAsync(options, token)).SessionsIndexed.Should().Be(2);
+        var before = await source.GetWatermarkAsync(token);
+
+        SourceFixtures.AddOpenCodeV2Sessions(temp.Path);
+        var changed = await CollectAsync(source.ListChangedSinceAsync(before, token));
+        changed.Select(session => session.Ref.NativeId).Should().Equal("ses_current", "ses_fixture0001", "ses_archive");
+        var live = await CollectAsync(source.ListAsync(SessionFilter.All, token));
+        live.Select(session => session.Ref.NativeId).Should().Equal("ses_current", "ses_fixture0001", "ses_fixture0000");
+        live[1].Title.Should().Be("Continued conversation");
+        live[1].Stats.MessageCount.Should().Be(1, "the migrated messages must not be counted twice");
+        live[2].Stats.MessageCount.Should().Be(4);
+
+        (await catalog.TopUpIfStaleAsync(null, token)).Should().BeTrue();
+        var hits = await catalog.SearchAsync(new SearchQuery { Text = "\"onboarding request form\"" }, QueryMode.IndexOnly, token);
+        hits.Should().ContainSingle().Which.Session.Ref.NativeId.Should().Be("ses_current");
+        hits[0].Snippets[0].TurnIndex.Should().Be(1);
+        var refresh = await catalog.RefreshIndexAsync(options, token);
+        refresh.SessionsIndexed.Should().Be(0);
+        refresh.SessionsRemoved.Should().Be(0);
+        (await catalog.ListAsync(SessionFilter.All, QueryMode.IndexOnly, token)).Select(s => s.Title)
+            .Should().Equal(live.Select(s => s.Title));
     }
 
     [Fact]

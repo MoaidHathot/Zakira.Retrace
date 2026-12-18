@@ -9,8 +9,8 @@ namespace Zakira.Retrace.Sources.OpenCode;
 /// Converts OpenCode's message and part JSON into the shared transcript model.
 /// </summary>
 /// <remarks>
-/// OpenCode stores a message as metadata only; the content lives in separate part rows keyed by
-/// message id. Part shapes observed in the wild:
+/// OpenCode 2 stores user text and assistant content directly in the message. Older versions
+/// store parts separately, keyed by message id. The content blocks share these shapes:
 /// <list type="bullet">
 ///   <item><description><c>text</c>: <c>{ type, text, time { start, end } }</c></description></item>
 ///   <item><description><c>reasoning</c>: <c>{ type, text, metadata }</c></description></item>
@@ -23,8 +23,9 @@ internal static class OpenCodeTranscriptBuilder
     /// <summary>Builds a transcript from raw rows.</summary>
     public static SessionTranscript Build(
         SessionSummary summary,
-        IReadOnlyList<OpenCodeMessage> messages,
-        IReadOnlyDictionary<string, List<string>> partsByMessage,
+        IEnumerable<OpenCodeMessage> messages,
+        int totalTurns,
+        IReadOnlyDictionary<string, List<string>>? partsByMessage,
         TranscriptOptions options)
     {
         var turns = new List<Turn>();
@@ -36,10 +37,8 @@ internal static class OpenCodeTranscriptBuilder
         int? nextTurn = null;
         string? firstUserText = null;
 
-        for (var index = 0; index < messages.Count; index++)
+        foreach (var (index, message) in messages.Index())
         {
-            var message = messages[index];
-
             if (options.FromTurn is { } from && index < from)
             {
                 continue;
@@ -55,8 +54,9 @@ internal static class OpenCodeTranscriptBuilder
             using var document = RetraceJson.TryParse(message.Data);
             var root = document?.RootElement ?? default;
 
-            var role = ParseRole(root.GetStringOrNull("role"));
-            var model = root.GetStringOrNull("modelID") ?? root.Path("model")?.GetStringOrNull("modelID");
+            var role = ParseRole(message.Type ?? root.GetStringOrNull("role"));
+            var modelRef = root.Path("model");
+            var model = root.GetStringOrNull("modelID") ?? modelRef?.GetStringOrNull("modelID") ?? modelRef?.GetStringOrNull("id");
             if (!string.IsNullOrWhiteSpace(model) && !models.Contains(model, StringComparer.OrdinalIgnoreCase))
             {
                 models.Add(model);
@@ -66,15 +66,37 @@ internal static class OpenCodeTranscriptBuilder
                 ?? message.TimeCreated;
 
             var blocks = new List<ContentBlock>();
-            if (partsByMessage.TryGetValue(message.Id, out var parts))
+            if (message.Type is not null)
+            {
+                // Index only the visible text and typed content. The rest of the payload can
+                // contain base64 file attachments and provider-specific copies of the response.
+                if (root.GetStringOrNull("text") is { } text && !string.IsNullOrWhiteSpace(text))
+                {
+                    blocks.Add(new TextBlock(text));
+                }
+
+                if (root.Path("content") is { ValueKind: JsonValueKind.Array } content)
+                {
+                    foreach (var part in content.EnumerateArray())
+                    {
+                        AddPart(part);
+                    }
+                }
+            }
+            else if (partsByMessage is not null && partsByMessage.TryGetValue(message.Id, out var parts))
             {
                 foreach (var part in parts)
                 {
-                    var block = ParsePart(part, options, files, ref toolCalls);
-                    if (block is not null)
-                    {
-                        blocks.Add(block);
-                    }
+                    using var partDocument = RetraceJson.TryParse(part);
+                    AddPart(partDocument?.RootElement ?? default);
+                }
+            }
+
+            void AddPart(JsonElement part)
+            {
+                if (ParsePart(part, options, files, ref toolCalls) is { } block)
+                {
+                    blocks.Add(block);
                 }
             }
 
@@ -122,7 +144,7 @@ internal static class OpenCodeTranscriptBuilder
             Models = models.Count > 0 ? models : summary.Models,
             Stats = summary.Stats with
             {
-                MessageCount = summary.Stats.MessageCount ?? messages.Count,
+                MessageCount = summary.Stats.MessageCount ?? totalTurns,
                 ToolCallCount = toolCalls
             }
         };
@@ -133,25 +155,18 @@ internal static class OpenCodeTranscriptBuilder
             Turns = turns,
             Files = files.Values.OrderBy(file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray(),
             References = [],
-            TotalTurns = messages.Count,
+            TotalTurns = totalTurns,
             NextTurnIndex = nextTurn,
             IsTruncated = truncated
         };
     }
 
     private static ContentBlock? ParsePart(
-        string partJson,
+        JsonElement root,
         TranscriptOptions options,
         Dictionary<string, TouchedFile> files,
         ref int toolCalls)
     {
-        using var document = RetraceJson.TryParse(partJson);
-        if (document is null)
-        {
-            return null;
-        }
-
-        var root = document.RootElement;
         var type = root.GetStringOrNull("type");
 
         switch (type)
@@ -191,13 +206,13 @@ internal static class OpenCodeTranscriptBuilder
 
     private static ToolCallBlock ParseToolPart(JsonElement root, TranscriptOptions options, Dictionary<string, TouchedFile> files)
     {
-        var toolName = root.GetStringOrNull("tool") ?? "tool";
+        var toolName = root.GetStringOrNull("tool") ?? root.GetStringOrNull("name") ?? "tool";
         var state = root.Path("state");
 
         var status = state?.GetStringOrNull("status");
         var title = state?.GetStringOrNull("title");
         var input = state?.Path("input");
-        var output = options.IncludeToolOutput ? state?.Path("output").ToDisplayText() : null;
+        var output = options.IncludeToolOutput ? ReadToolOutput(state) : null;
 
         if (output is not null && options.MaxToolOutputCharacters > 0 && output.Length > options.MaxToolOutputCharacters)
         {
@@ -208,8 +223,10 @@ internal static class OpenCodeTranscriptBuilder
 
         RecordFileFromToolInput(input, toolName, files);
 
-        var start = RetraceJson.FromEpochMilliseconds(state?.Path("time")?.GetInt64OrNull("start"));
-        var end = RetraceJson.FromEpochMilliseconds(state?.Path("time")?.GetInt64OrNull("end"));
+        var time = state?.Path("time") ?? root.Path("time");
+        var start = RetraceJson.FromEpochMilliseconds(
+            time?.GetInt64OrNull("start") ?? time?.GetInt64OrNull("ran") ?? time?.GetInt64OrNull("created"));
+        var end = RetraceJson.FromEpochMilliseconds(time?.GetInt64OrNull("end") ?? time?.GetInt64OrNull("completed"));
 
         return new ToolCallBlock
         {
@@ -219,8 +236,20 @@ internal static class OpenCodeTranscriptBuilder
             Output = output,
             Status = status,
             Duration = start is not null && end is not null ? end - start : null,
-            CallId = root.GetStringOrNull("callID")
+            CallId = root.GetStringOrNull("callID") ?? root.GetStringOrNull("id")
         };
+    }
+
+    private static string? ReadToolOutput(JsonElement? state)
+    {
+        if (state?.Path("content") is { ValueKind: JsonValueKind.Array } content)
+        {
+            return string.Join('\n', content.EnumerateArray()
+                .Where(part => part.GetStringOrNull("type") == "text")
+                .Select(part => part.GetStringOrNull("text")));
+        }
+
+        return state?.Path("output").ToDisplayText();
     }
 
     private static PatchBlock? ParsePatchPart(JsonElement root, TranscriptOptions options, Dictionary<string, TouchedFile> files)
@@ -277,7 +306,7 @@ internal static class OpenCodeTranscriptBuilder
     {
         "user" => TurnRole.User,
         "assistant" => TurnRole.Assistant,
-        "system" => TurnRole.System,
+        "system" or "synthetic" => TurnRole.System,
         "tool" => TurnRole.Tool,
         _ => TurnRole.Assistant
     };

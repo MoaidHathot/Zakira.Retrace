@@ -21,7 +21,7 @@ internal static class SourceFixtures
     // ---- OpenCode --------------------------------------------------------------------------
 
     /// <summary>
-    /// Writes an <c>opencode.db</c> matching OpenCode's current Drizzle-managed schema.
+    /// Writes an <c>opencode.db</c> matching OpenCode's original SQLite schema.
     /// </summary>
     public static void CreateOpenCodeDatabase(string dataDirectory, int sessions = 3, int messagesPerSession = 4)
     {
@@ -165,6 +165,55 @@ internal static class SourceFixtures
                 }
             }
         }
+    }
+
+    /// <summary>Adds the OpenCode 2 tables to an empty directory or an existing V1 store.</summary>
+    public static void AddOpenCodeV2Sessions(string dataDirectory)
+    {
+        Directory.CreateDirectory(dataDirectory);
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(dataDirectory, "opencode.db"),
+            Pooling = false
+        }.ToString());
+        connection.Open();
+
+        // A migrated store can still have the old row for ses_fixture0001. V2 keeps the
+        // message kind outside the JSON and gives messages a (non-contiguous) sequence number.
+        Execute(connection, """
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+                title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER,
+                time_archived INTEGER, agent TEXT, model TEXT, tokens_input INTEGER,
+                tokens_output INTEGER, tokens_reasoning INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+            INSERT INTO session_v2 VALUES
+                ('ses_current', 'proj1', NULL, 'current', 'P:/Github/Fixture', 'Current conversation', '2.3.0',
+                 $t, $t+3000, NULL, 'plan', '{"id":"fixture-model"}', 100, 20, 5),
+                ('ses_fixture0001', 'proj1', NULL, 'migrated', 'P:/Github/Fixture', 'Continued conversation', '2.3.0',
+                 $t, $t+2000, NULL, NULL, NULL, 0, 0, 0),
+                ('ses_archive', 'proj1', NULL, 'archived', 'P:/Github/Fixture', NULL, '2.3.0',
+                 $t, $t+1000, $t+1000, NULL, NULL, 0, 0, 0),
+                ('ses_child', 'proj1', 'ses_current', 'child', 'P:/Github/Fixture', 'Child', '2.3.0',
+                 $t, $t, NULL, NULL, NULL, 0, 0, 0);
+            INSERT INTO session_message VALUES
+                ('msg_a', 'ses_current', 'assistant', 9, $t, $t+500,
+                 '{"agent":"plan","model":{"id":"fixture-model"},"content":[
+                     {"type":"reasoning","text":"Check the registry"},
+                     {"type":"tool","id":"call_1","name":"read","time":{"created":1000,"completed":1500},
+                      "state":{"status":"completed","input":{"path":"form.md"},"content":[
+                          {"type":"text","text":"Form located"},{"type":"file","data":"hidden"}]}},
+                     {"type":"text","text":"Complete the onboarding request form for the new integration."}
+                 ]}'),
+                ('msg_z', 'ses_current', 'user', 2, $t, $t,
+                 '{"text":"How do we get started?","files":[{"data":"attachment"}]}'),
+                ('msg_idle', 'ses_current', 'idle', 12, $t, $t, '{"outcome":"completed"}'),
+                ('msg_moved', 'ses_fixture0001', 'user', 1, $t, $t, '{"text":"A follow-up after migrating."}');
+            """, ("$t", DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeMilliseconds()));
     }
 
     // ---- Copilot CLI -----------------------------------------------------------------------

@@ -59,8 +59,7 @@ public sealed class OpenCodeSessionSource : ISessionSource, IIncrementalSource
             case OpenCodeStoreKind.Sqlite:
                 try
                 {
-                    var count = await sqliteReader.CountSessionsAsync(config.IncludeChildSessions, cancellationToken).ConfigureAwait(false);
-                    var version = await sqliteReader.GetHarnessVersionAsync(cancellationToken).ConfigureAwait(false);
+                    var (count, version) = await sqliteReader.ProbeAsync(config.IncludeChildSessions, cancellationToken).ConfigureAwait(false);
                     return new SourceAvailability
                     {
                         IsAvailable = true,

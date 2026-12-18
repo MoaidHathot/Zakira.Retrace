@@ -1,12 +1,10 @@
 using System.Data.Common;
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Zakira.Retrace.Abstractions;
 using Zakira.Retrace.Core.Json;
 using Zakira.Retrace.Core.Storage;
-using Zakira.Retrace.Core.Text;
 
 namespace Zakira.Retrace.Sources.OpenCode;
 
@@ -15,9 +13,9 @@ namespace Zakira.Retrace.Sources.OpenCode;
 /// </summary>
 /// <remarks>
 /// The store is large: a routine install reaches multiple gigabytes, nearly all of it inside the
-/// <c>part.data</c> JSON blobs holding tool output and diffs. Every query here is written so the
+/// <c>part.data</c> or <c>session_message.data</c> JSON blobs holding tool output and diffs. The
 /// blob columns are only touched when a caller has explicitly asked for a transcript. Listing works
-/// entirely off the <c>session</c> table plus one batched count.
+/// entirely off session metadata plus batched message counts.
 /// </remarks>
 internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotDirectory)
 {
@@ -28,45 +26,48 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
     /// </summary>
     private const string ContentPartTypes = "'text','reasoning','tool','patch'";
 
+    // The V2 sequence also contains idle and agent/model switch events. Count and read exactly
+    // the same messages so pagination and indexed turn numbers agree with the transcript.
+    private static string MessageRows(bool isV2) => isV2
+        ? """
+          (SELECT id, session_id, type, seq, time_created, data FROM session_message
+           WHERE type IN ('user','assistant','system','synthetic'))
+          """
+        : "(SELECT id, session_id, NULL AS type, time_created AS seq, time_created, data FROM message)";
+
     private async Task<ReadOnlyDatabase> OpenAsync(CancellationToken cancellationToken) =>
         await ReadOnlyDatabase.OpenAsync(databasePath, snapshotDirectory, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
-    /// Counts the sessions that would actually be listed, for the availability probe.
+    /// Counts indexable sessions and reports the latest recorded OpenCode version.
     /// </summary>
     /// <remarks>
     /// Child sessions are excluded unless configured otherwise, so this has to apply the same
     /// predicate as listing. Reporting the raw table count would tell the user 2,000 sessions are
     /// available and then index 800 of them, which reads as a bug.
     /// </remarks>
-    public async Task<int> CountSessionsAsync(bool includeChildSessions, CancellationToken cancellationToken)
+    public async Task<(int Count, string? Version)> ProbeAsync(bool includeChildSessions, CancellationToken cancellationToken)
     {
         await using var database = await OpenAsync(cancellationToken).ConfigureAwait(false);
         var schema = await OpenCodeSchema.DiscoverAsync(database.Connection, cancellationToken).ConfigureAwait(false);
 
-        var predicate = !includeChildSessions && schema.HasParent ? " WHERE parent_id IS NULL" : string.Empty;
+        var predicate = includeChildSessions ? string.Empty : " WHERE parent_id IS NULL";
         var count = await database.Connection
-            .ExecuteScalarInt64Async($"SELECT COUNT(*) FROM session{predicate};", cancellationToken)
+            .ExecuteScalarInt64Async($"SELECT COUNT(*) FROM {schema.Sessions}{predicate};", cancellationToken)
             .ConfigureAwait(false);
-
-        return (int)(count ?? 0);
-    }
-
-    /// <summary>Reads the newest session version string, which reports the OpenCode build in use.</summary>
-    public async Task<string?> GetHarnessVersionAsync(CancellationToken cancellationToken)
-    {
-        await using var database = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        return await database.Connection
-            .ExecuteScalarStringAsync("SELECT version FROM session WHERE version IS NOT NULL ORDER BY time_updated DESC LIMIT 1;", cancellationToken)
+        var version = await database.Connection
+            .ExecuteScalarStringAsync($"SELECT version FROM {schema.Sessions} WHERE version IS NOT NULL ORDER BY time_updated DESC LIMIT 1;", cancellationToken)
             .ConfigureAwait(false);
+        return ((int)(count ?? 0), version);
     }
 
     /// <summary>Returns the newest update timestamp, used as the incremental watermark.</summary>
     public async Task<string?> GetWatermarkAsync(CancellationToken cancellationToken)
     {
         await using var database = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var schema = await OpenCodeSchema.DiscoverAsync(database.Connection, cancellationToken).ConfigureAwait(false);
         var value = await database.Connection
-            .ExecuteScalarInt64Async("SELECT MAX(time_updated) FROM session;", cancellationToken)
+            .ExecuteScalarInt64Async($"SELECT MAX(time_updated) FROM {schema.Sessions};", cancellationToken)
             .ConfigureAwait(false);
         return value?.ToString(CultureInfo.InvariantCulture);
     }
@@ -75,8 +76,9 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
     public async IAsyncEnumerable<string> ListIdsAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
         await using var database = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var schema = await OpenCodeSchema.DiscoverAsync(database.Connection, cancellationToken).ConfigureAwait(false);
         await using var command = database.Connection.CreateCommand();
-        command.CommandText = "SELECT id FROM session;";
+        command.CommandText = $"SELECT id FROM {schema.Sessions};";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -110,7 +112,7 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
             {(filter.Limit > 0 ? $"LIMIT {filter.Limit}" : string.Empty)};
             """;
 
-        var rows = new List<SessionSummary>();
+        var rows = new List<(SessionSummary Summary, bool IsV2)>();
         await using (var command = database.Connection.CreateCommand())
         {
             command.CommandText = sql;
@@ -122,16 +124,16 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                rows.Add(MapSession(reader));
+                rows.Add((MapSession(reader), reader.GetBoolean(OpenCodeColumns.IsV2)));
             }
         }
 
-        // Message counts come from one batched query over the page that was actually returned,
+        // Message counts come from batched queries over the page that was actually returned,
         // rather than a correlated subquery evaluated per candidate row. On a store with a hundred
         // thousand messages that difference is the whole latency budget of `retrace list`.
-        var counts = await CountMessagesAsync(database.Connection, rows.Select(row => row.Ref.NativeId).ToArray(), cancellationToken).ConfigureAwait(false);
+        var counts = await CountMessagesAsync(database.Connection, rows, cancellationToken).ConfigureAwait(false);
 
-        foreach (var row in rows)
+        foreach (var (row, _) in rows)
         {
             var count = counts.GetValueOrDefault(row.Ref.NativeId);
             if (filter.MinMessages is { } minimum && count < minimum)
@@ -149,7 +151,8 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
         await using var database = await OpenAsync(cancellationToken).ConfigureAwait(false);
         var schema = await OpenCodeSchema.DiscoverAsync(database.Connection, cancellationToken).ConfigureAwait(false);
 
-        SessionSummary? summary = null;
+        SessionSummary summary;
+        bool isV2;
         await using (var command = database.Connection.CreateCommand())
         {
             command.CommandText = $"""
@@ -160,21 +163,28 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
                 """;
             command.Parameters.AddWithValue("$id", sessionId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                summary = MapSession(reader);
+                return null;
             }
+
+            summary = MapSession(reader);
+            isV2 = reader.GetBoolean(OpenCodeColumns.IsV2);
         }
 
-        if (summary is null)
-        {
-            return null;
-        }
+        var partsByMessage = isV2 ? null : await ReadPartsAsync(database.Connection, sessionId, cancellationToken).ConfigureAwait(false);
+        var messages = MessageRows(isV2);
+        await using var count = database.Connection.CreateCommand($"SELECT COUNT(*) FROM {messages} WHERE session_id = $id;", ("$id", sessionId));
+        var total = Convert.ToInt32(await count.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
 
-        var messages = await ReadMessagesAsync(database.Connection, sessionId, cancellationToken).ConfigureAwait(false);
-        var partsByMessage = await ReadPartsAsync(database.Connection, sessionId, cancellationToken).ConfigureAwait(false);
-
-        return OpenCodeTranscriptBuilder.Build(summary, messages, partsByMessage, options);
+        // V2 inlines tool output and attachments in the message body. Stream one row at a time
+        // so even a short preview of a long session never buffers the entire raw transcript.
+        await using var read = database.Connection.CreateCommand($"""
+            SELECT id, data, time_created, type FROM {messages}
+            WHERE session_id = $id ORDER BY seq, id;
+            """, ("$id", sessionId));
+        await using var messagesReader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return OpenCodeTranscriptBuilder.Build(summary, ReadMessages(messagesReader, cancellationToken), total, partsByMessage, options);
     }
 
     private static (string Where, IReadOnlyList<(string Name, object Value)> Parameters) BuildWhere(
@@ -186,12 +196,12 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
         var clauses = new List<string>();
         var parameters = new List<(string, object)>();
 
-        if (!includeChildSessions && schema.HasParent)
+        if (!includeChildSessions)
         {
             clauses.Add("s.parent_id IS NULL");
         }
 
-        if (!filter.IncludeArchived && schema.HasArchived)
+        if (!filter.IncludeArchived)
         {
             clauses.Add("s.time_archived IS NULL");
         }
@@ -225,21 +235,21 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
             parameters.Add(("$workspacePrefix", normalized + "/%"));
         }
 
-        if (!string.IsNullOrWhiteSpace(filter.Agent) && schema.HasAgent)
+        if (!string.IsNullOrWhiteSpace(filter.Agent))
         {
             clauses.Add("s.agent = $agent COLLATE NOCASE");
             parameters.Add(("$agent", filter.Agent));
         }
 
-        if (!string.IsNullOrWhiteSpace(filter.Model) && schema.HasModel)
+        if (!string.IsNullOrWhiteSpace(filter.Model))
         {
             clauses.Add("s.model LIKE $model");
             parameters.Add(("$model", $"%{filter.Model}%"));
         }
 
-        if (!string.IsNullOrWhiteSpace(filter.Repository) && schema.HasProject)
+        if (!string.IsNullOrWhiteSpace(filter.Repository))
         {
-            clauses.Add("(p.worktree LIKE $repository OR s.directory LIKE $repository)");
+            clauses.Add(schema.HasProject ? "(p.worktree LIKE $repository OR s.directory LIKE $repository)" : "s.directory LIKE $repository");
             parameters.Add(("$repository", $"%{filter.Repository}%"));
         }
 
@@ -322,60 +332,47 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
         return root.GetStringOrNull("id") ?? root.GetStringOrNull("modelID");
     }
 
-    private static async Task<Dictionary<string, int>> CountMessagesAsync(SqliteConnection connection, string[] sessionIds, CancellationToken cancellationToken)
+    private static async Task<Dictionary<string, int>> CountMessagesAsync(
+        SqliteConnection connection,
+        List<(SessionSummary Summary, bool IsV2)> rows,
+        CancellationToken cancellationToken)
     {
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        if (sessionIds.Length == 0)
+        foreach (var group in rows.GroupBy(row => row.IsV2, row => row.Summary.Ref.NativeId))
         {
-            return counts;
-        }
-
-        // Chunked so the generated IN list stays well below SQLite's variable limit.
-        const int batchSize = 400;
-        for (var offset = 0; offset < sessionIds.Length; offset += batchSize)
-        {
-            var batch = sessionIds.Skip(offset).Take(batchSize).ToArray();
-            var placeholders = string.Join(",", batch.Select((_, index) => $"$p{index}"));
-
-            await using var command = connection.CreateCommand();
-            command.CommandText = $"SELECT session_id, COUNT(*) FROM message WHERE session_id IN ({placeholders}) GROUP BY session_id;";
-            for (var index = 0; index < batch.Length; index++)
+            // Count each session in the table that owns it, never in both copies.
+            foreach (var batch in group.Chunk(400))
             {
-                command.Parameters.AddWithValue($"$p{index}", batch[index]);
-            }
+                var placeholders = string.Join(",", batch.Select((_, index) => $"$p{index}"));
+                await using var command = connection.CreateCommand();
+                command.CommandText = $"SELECT session_id, COUNT(*) FROM {MessageRows(group.Key)} WHERE session_id IN ({placeholders}) GROUP BY session_id;";
+                for (var index = 0; index < batch.Length; index++)
+                {
+                    command.Parameters.AddWithValue($"$p{index}", batch[index]);
+                }
 
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                counts[reader.GetString(0)] = (int)reader.GetInt64(1);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    counts[reader.GetString(0)] = (int)reader.GetInt64(1);
+                }
             }
         }
 
         return counts;
     }
 
-    private static async Task<List<OpenCodeMessage>> ReadMessagesAsync(SqliteConnection connection, string sessionId, CancellationToken cancellationToken)
+    private static IEnumerable<OpenCodeMessage> ReadMessages(SqliteDataReader reader, CancellationToken cancellationToken)
     {
-        var messages = new List<OpenCodeMessage>();
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT id, data, time_created
-            FROM message
-            WHERE session_id = $id
-            ORDER BY time_created, id;
-            """;
-        command.Parameters.AddWithValue("$id", sessionId);
-
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        while (reader.Read())
         {
-            messages.Add(new OpenCodeMessage(
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return new OpenCodeMessage(
                 reader.GetString(0),
                 reader.GetNullableString(1) ?? "{}",
-                reader.GetEpochMilliseconds(2)));
+                reader.GetEpochMilliseconds(2),
+                reader.GetNullableString(3));
         }
-
-        return messages;
     }
 
     private static async Task<Dictionary<string, List<string>>> ReadPartsAsync(SqliteConnection connection, string sessionId, CancellationToken cancellationToken)
@@ -411,5 +408,5 @@ internal sealed class OpenCodeSqliteReader(string databasePath, string snapshotD
     }
 }
 
-/// <summary>One row of OpenCode's <c>message</c> table, with its payload still unparsed.</summary>
-internal sealed record OpenCodeMessage(string Id, string Data, DateTimeOffset? TimeCreated);
+/// <summary>V2 stores the message type in its own column. Older stores carry the role in the JSON.</summary>
+internal sealed record OpenCodeMessage(string Id, string Data, DateTimeOffset? TimeCreated, string? Type = null);

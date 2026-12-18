@@ -4,88 +4,67 @@ using Zakira.Retrace.Core.Storage;
 namespace Zakira.Retrace.Sources.OpenCode;
 
 /// <summary>
-/// Which optional columns the installed OpenCode database actually has.
+/// The session metadata available in the installed OpenCode database.
 /// </summary>
 /// <remarks>
-/// OpenCode's schema is managed by migrations that add columns over time: <c>agent</c>,
-/// <c>model</c>, <c>cost</c>, and the <c>tokens_*</c> family all arrived after the initial session
-/// table. Probing once per connection and building the projection from the result means Retrace
-/// reads a two-year-old install and a nightly build with the same code path, instead of failing on
-/// "no such column".
+/// OpenCode 2 leaves the original tables in place after copying sessions into <c>session_v2</c>.
+/// Expose one row per native id, preferring the migrated row before applying any filters. The same
+/// view must drive freshness, pruning, listings and transcript lookup, or an old table can make a
+/// refresh look complete while the newest conversations are invisible.
 /// </remarks>
-internal sealed record OpenCodeSchema
+internal sealed record OpenCodeSchema(string Sessions, bool HasProject)
 {
-    /// <summary>Whether the <c>session.agent</c> column exists.</summary>
-    public bool HasAgent { get; init; }
-
-    /// <summary>Whether the <c>session.model</c> JSON column exists.</summary>
-    public bool HasModel { get; init; }
-
-    /// <summary>Whether the <c>session.cost</c> column exists.</summary>
-    public bool HasCost { get; init; }
-
-    /// <summary>Whether the <c>session.tokens_*</c> columns exist.</summary>
-    public bool HasTokens { get; init; }
-
-    /// <summary>Whether the <c>session.time_archived</c> column exists.</summary>
-    public bool HasArchived { get; init; }
-
-    /// <summary>Whether the <c>session.parent_id</c> column exists.</summary>
-    public bool HasParent { get; init; }
-
-    /// <summary>Whether the summary roll-up columns exist.</summary>
-    public bool HasSummary { get; init; }
-
-    /// <summary>Whether a <c>project</c> table exists to join worktree metadata from.</summary>
-    public bool HasProject { get; init; }
-
-    /// <summary>Probes the connection.</summary>
-    public static async Task<OpenCodeSchema> DiscoverAsync(SqliteConnection connection, CancellationToken cancellationToken) => new()
-    {
-        HasAgent = await connection.ColumnExistsAsync("session", "agent", cancellationToken).ConfigureAwait(false),
-        HasModel = await connection.ColumnExistsAsync("session", "model", cancellationToken).ConfigureAwait(false),
-        HasCost = await connection.ColumnExistsAsync("session", "cost", cancellationToken).ConfigureAwait(false),
-        HasTokens = await connection.ColumnExistsAsync("session", "tokens_output", cancellationToken).ConfigureAwait(false),
-        HasArchived = await connection.ColumnExistsAsync("session", "time_archived", cancellationToken).ConfigureAwait(false),
-        HasParent = await connection.ColumnExistsAsync("session", "parent_id", cancellationToken).ConfigureAwait(false),
-        HasSummary = await connection.ColumnExistsAsync("session", "summary_files", cancellationToken).ConfigureAwait(false),
-        HasProject = await connection.TableExistsAsync("project", cancellationToken).ConfigureAwait(false)
-    };
-
-    /// <summary>
-    /// Builds the session projection, substituting <c>NULL</c> for every column this database does
-    /// not have so the reader can always use fixed ordinals.
-    /// </summary>
-    public string BuildSessionProjection() => string.Join(",\n       ",
+    // Only these columns are read, in OpenCodeColumns order. Migrations added the optional
+    // fields at different times, so the two tables need not have identical schemas.
+    private static readonly string[] SessionColumns =
     [
-        "s.id",
-        "s.project_id",
-        HasParent ? "s.parent_id" : "NULL AS parent_id",
-        "s.slug",
-        "s.directory",
-        "s.title",
-        "s.version",
-        HasSummary ? "s.summary_additions" : "NULL AS summary_additions",
-        HasSummary ? "s.summary_deletions" : "NULL AS summary_deletions",
-        HasSummary ? "s.summary_files" : "NULL AS summary_files",
-        "s.time_created",
-        "s.time_updated",
-        HasArchived ? "s.time_archived" : "NULL AS time_archived",
-        HasAgent ? "s.agent" : "NULL AS agent",
-        HasModel ? "s.model" : "NULL AS model",
-        HasCost ? "s.cost" : "NULL AS cost",
-        HasTokens ? "s.tokens_input" : "NULL AS tokens_input",
-        HasTokens ? "s.tokens_output" : "NULL AS tokens_output",
-        HasTokens ? "s.tokens_reasoning" : "NULL AS tokens_reasoning",
-        HasProject ? "p.worktree" : "NULL AS worktree",
-        HasProject ? "p.vcs" : "NULL AS vcs",
-        HasProject ? "p.name" : "NULL AS project_name"
-    ]);
+        "id", "project_id", "parent_id", "slug", "directory", "title", "version",
+        "summary_additions", "summary_deletions", "summary_files", "time_created", "time_updated",
+        "time_archived", "agent", "model", "cost", "tokens_input", "tokens_output", "tokens_reasoning"
+    ];
 
-    /// <summary>The <c>FROM</c> clause, joining the project table only when it exists.</summary>
+    public static async Task<OpenCodeSchema> DiscoverAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        var v2 = await connection.TableExistsAsync("session_message", cancellationToken).ConfigureAwait(false)
+            ? await ProjectAsync(connection, "session_v2", isV2: true, cancellationToken).ConfigureAwait(false)
+            : null;
+        var legacy = await ProjectAsync(connection, "session", isV2: false, cancellationToken).ConfigureAwait(false);
+        var sessions = (v2, legacy) switch
+        {
+            (not null, not null) => $"""
+                {v2}
+                UNION ALL
+                {legacy} WHERE NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = session.id)
+                """,
+            _ => v2 ?? legacy ?? throw new InvalidDataException("No OpenCode session tables found.")
+        };
+        return new OpenCodeSchema($"({sessions})", await connection.TableExistsAsync("project", cancellationToken).ConfigureAwait(false));
+    }
+
+    private static async Task<string?> ProjectAsync(SqliteConnection connection, string table, bool isV2, CancellationToken cancellationToken)
+    {
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using var command = connection.CreateCommand($"PRAGMA table_info({table});");
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            columns.Add(reader.GetString(1));
+        }
+
+        if (columns.Count == 0)
+        {
+            return null;
+        }
+
+        var projection = SessionColumns.Select(name => columns.Contains(name) ? name : $"NULL AS {name}");
+        return $"SELECT {string.Join(", ", projection)}, {(isV2 ? 1 : 0)} AS is_v2 FROM {table}";
+    }
+
+    public string BuildSessionProjection() => HasProject ? "s.*, p.worktree, p.name" : "s.*, NULL, NULL";
+
     public string BuildFromClause() => HasProject
-        ? "FROM session s LEFT JOIN project p ON p.id = s.project_id"
-        : "FROM session s";
+        ? $"FROM {Sessions} s LEFT JOIN project p ON p.id = s.project_id"
+        : $"FROM {Sessions} s";
 }
 
 /// <summary>Fixed column ordinals for the projection above.</summary>
@@ -110,7 +89,7 @@ internal static class OpenCodeColumns
     public const int TokensInput = 16;
     public const int TokensOutput = 17;
     public const int TokensReasoning = 18;
-    public const int Worktree = 19;
-    public const int Vcs = 20;
+    public const int IsV2 = 19;
+    public const int Worktree = 20;
     public const int ProjectName = 21;
 }
