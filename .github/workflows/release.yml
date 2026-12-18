@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: nuget-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'MoaidHathot/Zakira.Retrace' && !github.event.release.prerelease
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    name: Publish to nuget.org
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget
+      url: https://www.nuget.org/packages/Zakira.Retrace/${{ steps.package.outputs.version }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nupkg
+          path: artifacts
+
+      - name: Verify release tag against the packed version
+        id: package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          base="artifacts/Zakira.Retrace.$version"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! -s "$base.nupkg" || ! -s "$base.snupkg" ]]; then
+            echo '::error::Expected v<VersionPrefix> and matching Zakira.Retrace package and symbols.'
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: NuGet Trusted Publishing
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      # dotnet also pushes the matching .snupkg alongside the tool package.
+      - name: Push tool and symbols
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: >-
+          dotnet nuget push "artifacts/Zakira.Retrace.$VERSION.nupkg"
+          --source https://api.nuget.org/v3/index.json
+          --api-key "$NUGET_API_KEY"
+
+  assets:
+    name: Attach the published packages to the release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nupkg
+          path: artifacts
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="artifacts/Zakira.Retrace.${GITHUB_REF_NAME#v}"
+          gh release upload "$GITHUB_REF_NAME" "$base.nupkg" "$base.snupkg" --repo "$GITHUB_REPOSITORY"

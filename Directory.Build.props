@@ -36,11 +36,10 @@
   <PropertyGroup Label="Versioning">
     <!--
       Single source of truth for the version stamped on the produced NuGet package,
-      assembly, and file. To cut a release, edit this number, commit, push, then run
-      ./pack.ps1 (or ./pack.ps1 -Push). The release script intentionally does NOT expose
-      a -Version override: the only way to change what ships is to change this file.
+      assembly, and file. Publish a GitHub release tagged v<VersionPrefix> from the
+      commit containing the bump. The release workflow checks the tag against the package.
     -->
-    <VersionPrefix>0.4.0</VersionPrefix>
+    <VersionPrefix>0.4.1</VersionPrefix>
   </PropertyGroup>
 
   <PropertyGroup Label="Repository metadata">

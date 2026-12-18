@@ -35,7 +35,7 @@ by the agents themselves.
 
 | Source | Store | Search | Resume |
 |---|---|---|---|
-| **OpenCode** | `~/.local/share/opencode/opencode.db`, with automatic fallback to the legacy JSON tree | Retrace index | `opencode --session <id>`, `--fork` supported |
+| **OpenCode** | `~/.local/share/opencode/opencode.db` (OpenCode 2 and earlier SQLite layouts), with fallback to the legacy JSON tree | Retrace index | `opencode --session <id>`, `--fork` supported |
 | **GitHub Copilot CLI** | `~/.copilot/session-store.db`, plus the optional JSONL event log for tool calls | Retrace index, or the harness's own FTS5 index in `--live` mode | `copilot --resume=<id>` |
 | **Copilot in VS Code** | `workspaceStorage/<hash>/chatSessions/*.json` and `*.jsonl`, across stable and Insiders | Retrace index | Opens the workspace only — see below |
 
@@ -43,6 +43,10 @@ All reads are strictly read-only. Every harness keeps its database open while ru
 opens them with `Mode=ReadOnly` plus `PRAGMA query_only`, disables connection pooling, and falls
 back to a consistent snapshot copy (database plus `-wal` and `-shm`) when the live file will not
 open.
+
+**After upgrading to OpenCode 2:** if recent sessions are missing from an existing index, run
+`retrace index refresh --source opencode --no-embed` for a quick keyword update. Retrace reads
+both SQLite layouts and uses the OpenCode 2 copy when the same session occurs in both.
 
 **On VS Code resume:** VS Code has no command-line switch that reopens a specific chat session.
 `retrace resume` on a VS Code session prints `code <folder>`, tells you plainly that the
@@ -81,7 +85,7 @@ you would otherwise chain
 three commands together for bound to single keys.
 
 ```
-╭─ ◆ retrace ─────────────────────────────────────── hybrid · 12,039 indexed · v0.4.0 ─╮
+╭─ ◆ retrace ─────────────────────────────────────── hybrid · 12,039 indexed · v0.4.1 ─╮
 │ ❯ retry backoff▏                                                                     │
 ╰──────────────────────────────────────────────────────────────────────────────────────╯
  F2 providers: all · time: all time
@@ -613,6 +617,19 @@ maintainer's machines and does not declare nuget.org. On a machine with ordinary
 dotnet restore Zakira.Retrace.slnx --configfile .github/nuget.ci.config
 dotnet build Zakira.Retrace.slnx --no-restore
 ```
+
+### Publishing a release
+
+Update `VersionPrefix` in `Directory.Build.props` and the tool's `PackageReleaseNotes`, then publish
+a stable GitHub release tagged `v<VersionPrefix>` from that commit. The `release.yml` workflow runs
+the cross-platform build and tests, checks that the tag matches the package, publishes to nuget.org
+using Trusted Publishing, and attaches the `.nupkg` and `.snupkg` to the release.
+
+The `nuget` GitHub environment supplies the `NUGET_USER` variable (the NuGet profile name). Its
+[Trusted Publishing policy](https://www.nuget.org/account/TrustedPublishing) permits pushing new
+versions of `Zakira.Retrace` from `MoaidHathot/Zakira.Retrace`, workflow `release.yml`, environment
+`nuget`. To mirror a release to a local folder feed, download the `.nupkg` release asset and run
+`dotnet nuget push <package.nupkg> --source <feed-directory> --no-symbols`.
 
 ## License
 
